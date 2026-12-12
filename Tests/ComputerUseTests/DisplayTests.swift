@@ -23,13 +23,13 @@ struct DisplayTests {
         #expect(left.position(global) == Screen.Position(x: 720, y: 405))
         #expect(left.position(.zero) == nil)
 
-        let window = try #require(DesktopContext.Window(app: "Editor", title: "  File\n title ",
+        let window = try #require(DesktopContext.Window(windowId: 7, app: "Editor", title: "  File\n title ",
                                                        bounds: left.bounds, on: left, selected: 8))
         #expect(window.display == 8)
         #expect(window.title == "File title")
         #expect(window.x == 720)
         #expect(window.y == 405)
-        let remote = try #require(DesktopContext.Window(app: "Editor", title: "Another screen",
+        let remote = try #require(DesktopContext.Window(windowId: 7, app: "Editor", title: "Another screen",
                                                        bounds: left.bounds, on: left, selected: 1))
         #expect(remote.title == "Another screen")
         #expect(remote.display == 8)
@@ -37,9 +37,9 @@ struct DisplayTests {
         let split = CGRect(x: -320, y: 360, width: 800, height: 320)
         #expect(left.center(of: split) == Screen.Position(x: 1350, y: 405))
         let other = CGRect(x: 0, y: 0, width: 512, height: 512)
-        #expect(DesktopContext.Window(app: "Other", title: nil, bounds: other, on: left, selected: 8) == nil)
+        #expect(DesktopContext.Window(windowId: 7, app: "Other", title: nil, bounds: other, on: left, selected: 8) == nil)
         #expect(throws: Failure.self) { try left.checkKeyboardTarget(other) }
-        try left.checkKeyboardTarget(left.bounds)
+        #expect(throws: Failure.self) { try left.checkKeyboardTarget(left.bounds) }
     }
 
     @Test func rearrangementOrWrongDisplayInvalidatesInput() throws {

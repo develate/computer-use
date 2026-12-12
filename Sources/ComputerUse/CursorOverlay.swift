@@ -25,6 +25,13 @@ enum CursorChannel {
         return file
     }
 
+    static func position() -> CGPoint? {
+        guard let path = ProcessInfo.processInfo.environment["DEVELATE_CURSOR_PATH"],
+              let file = open(path, writing: false) else { return nil }
+        defer { try? file.close() }
+        return try? latest(in: file)
+    }
+
     static func publish(_ point: CGPoint, to file: FileHandle?) throws {
         guard let file else { return }
         let bytes = try JSONEncoder().encode([Int(point.x.rounded()), Int(point.y.rounded())])

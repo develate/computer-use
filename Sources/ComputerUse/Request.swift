@@ -10,24 +10,29 @@ struct Screen: Equatable {
     let display: CGDirectDisplayID
     let bounds: CGRect
     let application: Int32
+    let target: WindowEntry?
     let width: Int
     let height: Int
 
-    init(display: CGDirectDisplayID, bounds: CGRect, application: Int32) throws {
+    init(display: CGDirectDisplayID, bounds: CGRect, application: Int32, target: WindowEntry? = nil) throws {
         guard bounds.width > 0, bounds.height > 0 else {
             throw Failure("No active display was found.")
         }
         self.display = display
         self.bounds = bounds
-        self.application = application
+        self.application = target?.pid ?? application
+        self.target = target
         let scale = min(1, 1440 / max(bounds.width, bounds.height))
         width = max(1, Int((bounds.width * scale).rounded()))
         height = max(1, Int((bounds.height * scale).rounded()))
     }
 
-    // Reject coordinates from another display size or a different foreground app.
+    // Titles and stacking order may change without invalidating the coordinates.
     var frame: String {
-        "\(display)-\(Int(bounds.minX)),\(Int(bounds.minY))-\(Int(bounds.width))x\(Int(bounds.height))-\(application)"
+        let base = "\(display)-\(Int(bounds.minX)),\(Int(bounds.minY))-\(Int(bounds.width))x\(Int(bounds.height))-\(application)"
+        guard let target else { return base }
+        let rect = target.bounds
+        return "\(base)-\(target.id)-\(rect.minX),\(rect.minY),\(rect.width),\(rect.height)"
     }
 
     func point(_ x: Int?, _ y: Int?) throws -> CGPoint {
@@ -43,34 +48,99 @@ struct Screen: Equatable {
 
 struct Request: Decodable {
     enum Action: String, Decodable {
-        case status, context, screenshot, click, move, drag, scroll, type, key
+        case status, context, screenshot, click, move, drag, scroll, type, key, press, wait, batch
         case readScreen = "read_screen"
         case doubleClick = "double_click"
         case rightClick = "right_click"
+        case openApp = "open_app"
     }
+
+    static let batchLimit = 20
+    static let batchWaitLimit: TimeInterval = 5
 
     let action: Action
     let frame: String?
     let display: CGDirectDisplayID?
-    let x, y, endX, endY, lines: Int?
-    let text, key, query: String?
+    let x, y, endX, endY, lines, ms: Int?
+    let text, key, query, app: String?
+    let window: Bool?
+    let windowId: CGWindowID?
+    let element: ControlRef?
+    let actions: [Request]?
+
+    func checkFrame(on screen: Screen) throws {
+        guard frame == screen.frame, display == nil || display == screen.display else {
+            throw Failure("Capture the screen again and use its frame. The display or target window may have changed.")
+        }
+    }
 
     func input(on screen: Screen) throws -> Input {
-        guard frame == screen.frame, display == nil || display == screen.display else {
-            throw Failure("Capture the screen again and use its frame. The display or foreground app may have changed.")
+        try checkFrame(on: screen)
+        return try gesture(on: screen)
+    }
+
+    /// Validates a single input or a whole batch before any event is posted.
+    func steps(on screen: Screen) throws -> [Step] {
+        try checkFrame(on: screen)
+        guard action == .batch else { return [try step(on: screen, waited: 0).step] }
+        guard let actions, (1...Self.batchLimit).contains(actions.count) else {
+            throw Failure("Send 1–\(Self.batchLimit) actions in a batch.")
+        }
+        var waited: TimeInterval = 0
+        return try actions.enumerated().map { index, request in
+            do {
+                let result = try request.step(on: screen, waited: waited)
+                waited = result.waited
+                return result.step
+            } catch let failure as Failure {
+                throw Failure("Step \(index + 1): \(failure.error) Nothing was sent.")
+            }
+        }
+    }
+
+    private func step(on screen: Screen, waited: TimeInterval) throws -> (step: Step, waited: TimeInterval) {
+        switch action {
+        case .press:
+            guard let element else { throw Failure("Press needs an element id from the latest result.") }
+            try element.validate()
+            if let target = screen.target, !element.belongs(to: target) {
+                throw Failure("The control belongs to another window. Inspect the target again.")
+            }
+            return (.press(element), waited)
+        case .wait:
+            guard let ms, (50...3000).contains(ms) else { throw Failure("Wait between 50 and 3000 ms.") }
+            let total = waited + TimeInterval(ms) / 1000
+            guard total <= Self.batchWaitLimit else {
+                throw Failure("A batch can wait at most \(Int(Self.batchWaitLimit)) seconds in total.")
+            }
+            return (.wait(TimeInterval(ms) / 1000), total)
+        case .status, .context, .screenshot, .readScreen, .openApp, .batch:
+            throw Failure("Batches accept only click, double_click, right_click, move, drag, scroll, type, key, press and wait.")
+        default:
+            return (.input(try gesture(on: screen)), waited)
+        }
+    }
+
+    private func gesture(on screen: Screen) throws -> Input {
+        func pointer(_ x: Int?, _ y: Int?) throws -> CGPoint {
+            let point = try screen.point(x, y)
+            guard screen.target?.bounds.contains(point) != false else {
+                throw Failure("Use coordinates inside the selected window.")
+            }
+            return point
         }
         switch action {
         case .click, .doubleClick, .rightClick:
-            return .click(try screen.point(x, y), right: action == .rightClick, count: action == .doubleClick ? 2 : 1)
+            return .click(try pointer(x, y), right: action == .rightClick, count: action == .doubleClick ? 2 : 1)
         case .move:
             return .move(try screen.point(x, y))
         case .drag:
-            return .drag(try screen.point(x, y), try screen.point(endX, endY))
+            return .drag(try pointer(x, y), try pointer(endX, endY))
         case .scroll:
             guard let lines, (-50...50).contains(lines), lines != 0 else {
                 throw Failure("Scroll by 1–50 lines, positive for down or negative for up.")
             }
-            return .scroll(try screen.point(x, y), Int32(lines))
+            return .scroll(try pointer(x, y), Int32(lines))
         case .type:
             guard let text, !text.isEmpty, text.utf16.count <= 2000, !text.contains("\0") else {
                 throw Failure("Supply 1–2000 UTF-16 units of text without null characters.")
@@ -80,6 +150,24 @@ struct Request: Decodable {
             return try .key(Shortcut(key ?? ""))
         default:
             throw Failure("Expected an input action.")
+        }
+    }
+}
+
+/// One validated unit of work in an input call.
+enum Step: Equatable {
+    case input(Input)
+    case press(ControlRef)
+    case wait(TimeInterval)
+
+    @MainActor func perform(on screen: Screen) throws {
+        switch self {
+        case .input(let input):
+            try input.post(on: screen)
+        case .press(let element):
+            try Accessibility.press(element, on: screen)
+        case .wait(let seconds):
+            ComputerUse.pump(for: seconds)
         }
     }
 }
