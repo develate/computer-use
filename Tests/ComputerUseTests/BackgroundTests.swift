@@ -13,11 +13,11 @@ struct BackgroundTests {
 
     @Test func switchingForegroundAppsDoesNotRetargetInput() throws {
         let view = try screen(window)
-        #expect(try view.backgroundTarget(frontmost: 100) == window)
-        #expect(try view.backgroundTarget(frontmost: 200) == window)
-        #expect(throws: Failure.self) { try view.backgroundTarget(frontmost: window.pid) }
-        #expect(throws: Failure.self) { try view.backgroundTarget(frontmost: nil) }
-        #expect(throws: Failure.self) { try screen(nil).backgroundTarget(frontmost: 100) }
+        #expect(try view.inputTarget(frontmost: 100) == window)
+        #expect(try view.inputTarget(frontmost: 200) == window)
+        #expect(try view.inputTarget(frontmost: window.pid) == window)
+        #expect(throws: Failure.self) { try view.inputTarget(frontmost: nil) }
+        #expect(throws: Failure.self) { try screen(nil).inputTarget(frontmost: 100) }
         try view.checkKeyboardTarget(window.bounds)
         #expect(throws: Failure.self) { try view.checkKeyboardTarget(nil) }
         #expect(throws: Failure.self) { try view.checkKeyboardTarget(window.bounds.offsetBy(dx: 10, dy: 0)) }

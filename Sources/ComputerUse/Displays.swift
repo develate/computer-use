@@ -75,12 +75,12 @@ extension Screen {
         try Screen.current(display, windowId: target?.id)
     }
 
-    func backgroundTarget(frontmost: pid_t?) throws -> WindowEntry {
+    func inputTarget(frontmost: pid_t?) throws -> WindowEntry {
         guard let target, target.pid > 0 else {
-            throw Failure("Select a background window with open_app or context and windowId first.")
+            throw Failure("Select a window with open_app or context and windowId first.")
         }
-        guard let frontmost, frontmost != target.pid else {
-            throw Failure("The target app is in use. Leave it in the background before sending input.")
+        guard frontmost != nil else {
+            throw Failure("Cannot identify the frontmost app. Inspect the desktop again.")
         }
         return target
     }
@@ -90,12 +90,12 @@ extension Screen {
         guard try refreshed().frame == frame else {
             throw Failure("The display or target window changed. Inspect it again.")
         }
-        return try backgroundTarget(frontmost: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+        return try inputTarget(frontmost: NSWorkspace.shared.frontmostApplication?.processIdentifier)
     }
 
     func checkKeyboardTarget(_ focusedWindow: CGRect?) throws {
         guard let target, Accessibility.sameFrame(focusedWindow, target.bounds) else {
-            throw Failure("Cannot confirm keyboard focus in the selected background window. Inspect the app again.")
+            throw Failure("Cannot confirm keyboard focus in the selected window. Inspect the app again.")
         }
     }
 

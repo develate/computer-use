@@ -20,12 +20,12 @@ enum Input: Equatable {
         event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(target.pid))
         guard event.type != .keyDown, event.type != .keyUp else { return }
         guard let setLocation = setWindowLocation, let windowNumber = CGEventField(rawValue: 51) else {
-            throw Failure("Background pointer input is unavailable. Use press on an accessible control.")
+            throw Failure("Window-specific pointer input is unavailable. Use press on an accessible control.")
         }
         let id = Int64(target.id)
         event.setIntegerValueField(windowNumber, value: id)
         guard event.getIntegerValueField(windowNumber) == id else {
-            throw Failure("Could not address the background window. Use press on an accessible control.")
+            throw Failure("Could not address the selected window. Use press on an accessible control.")
         }
         if event.type != .scrollWheel {
             event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: id)
