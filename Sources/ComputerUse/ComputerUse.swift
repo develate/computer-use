@@ -49,17 +49,11 @@ struct ComputerUse {
             case .status:
                 output = try encoder.encode(DesktopStatus())
             case .context:
-                let screen = try Screen.current(request.display, windowId: request.windowId, selectTop: true)
-                let context = try DesktopContext(screen: screen, query: request.query)
-                guard try screen.frame == screen.refreshed().frame else {
-                    throw Failure("The target window or display changed. Inspect the display again.")
-                }
-                output = try encoder.encode(context)
+                output = try encoder.encode(try Screen.observing {
+                    try Screen.current(request.display, windowId: request.windowId, selectTop: true)
+                } _: { try DesktopContext(screen: $0, query: request.query) })
             case .screenshot, .readScreen:
-                let screen = try Screen.current(request.display, windowId: request.windowId, selectTop: request.window == true)
-                let snapshot = try await screen.capture(readText: request.action == .readScreen, query: request.query,
-                                                        window: request.window == true || request.windowId != nil)
-                output = try encoder.encode(snapshot)
+                output = try encoder.encode(try await capture(request))
             case .openApp:
                 output = try encoder.encode(try await AppLauncher.open(request))
             default:
@@ -72,22 +66,36 @@ struct ComputerUse {
         FileHandle.standardOutput.write(output)
     }
 
-    /// Run every step against one frame, stop at the first failure, then report the new state.
+    /// Try again while the user resizes the window, because the image no longer fits its frame.
+    @MainActor static func capture(_ request: Request) async throws -> Snapshot {
+        var attempt = 1
+        while true {
+            let screen = try Screen.current(request.display, windowId: request.windowId, selectTop: request.window == true)
+            do {
+                return try await screen.capture(readText: request.action == .readScreen, query: request.query,
+                                                window: request.window == true || request.windowId != nil)
+            } catch {
+                guard attempt < 4, let target = screen.target, let now = WindowList.find(target.id), !now.sameSize(as: target) else {
+                    throw error
+                }
+                attempt += 1
+                pump(for: 0.2)
+            }
+        }
+    }
+
+    /// Run every step against one observation, stop at the first failure, then report the new state.
     @MainActor static func perform(_ request: Request) throws -> InputResult {
-        let screen = try Screen.current(request.display, windowId: request.windowId)
+        let screen = try request.observedScreen()
         let steps = try request.steps(on: screen)
+        let foreground = Foreground()
         var completed = 0
         var failed: String?
         for (index, step) in steps.enumerated() {
             do {
-                if index > 0 {
-                    pump(for: 0)
-                    guard try screen.refreshed().frame == screen.frame else {
-                        throw Failure("The target window or display changed. Continue from the state below.")
-                    }
-                }
                 try step.perform(on: screen)
                 completed += 1
+                if let target = screen.target { foreground.giveBack(from: target.pid) }
             } catch {
                 // A single action keeps reporting failures as errors, as before batches existed.
                 if steps.count == 1 { throw error }
@@ -96,11 +104,10 @@ struct ComputerUse {
             }
         }
 
-        pump(for: settle)
+        foreground.settle(settle, target: screen.target?.pid)
         do {
-            let after = try screen.refreshed()
-            return InputResult(ok: failed == nil, completed: completed, failed: failed,
-                               state: ControlState(screen: after), stateError: nil)
+            let state = try Screen.observing(screen.refreshed) { ControlState(screen: $0) }
+            return InputResult(ok: failed == nil, completed: completed, failed: failed, state: state, stateError: nil)
         } catch {
             return InputResult(ok: failed == nil, completed: completed, failed: failed, state: nil,
                                stateError: "Inspect the display again: " + ((error as? Failure)?.error ?? "it is unavailable."))

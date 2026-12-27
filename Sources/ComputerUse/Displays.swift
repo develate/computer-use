@@ -39,64 +39,82 @@ struct DesktopStatus: Encodable {
 }
 
 extension Screen {
+    /// A window ID wins over the requested display, because the user may have moved the window since.
     @MainActor static func current(_ requested: CGDirectDisplayID? = nil, windowId: CGWindowID? = nil,
                                    selectTop: Bool = false) throws -> Screen {
-        let entries = WindowList.onScreen()
-        let selected = windowId.flatMap { id in entries.first { $0.id == id } }
-        let display: CGDirectDisplayID
-        if let requested {
-            display = requested
-        } else if let selected {
-            let center = CGPoint(x: selected.bounds.midX, y: selected.bounds.midY)
-            let displays = try DesktopStatus().displays
-            display = displays.first { CGDisplayBounds($0.id).contains(center) }?.id
-                ?? displays.first { CGDisplayBounds($0.id).intersects(selected.bounds) }?.id
-                ?? CGMainDisplayID()
-        } else {
-            display = CGMainDisplayID()
+        if let windowId {
+            guard let target = WindowList.find(windowId) else {
+                throw Failure("The selected window was closed. Use context to select a window.")
+            }
+            let display = home(of: target.bounds, preferring: requested)
+            return try Screen(display: display, bounds: CGDisplayBounds(display), application: 0, target: target)
         }
-        guard CGDisplayIsActive(display) != 0, CGDisplayMirrorsDisplay(display) == kCGNullDirectDisplay else {
+        let display = requested ?? CGMainDisplayID()
+        guard isUsable(display) else {
             throw Failure("The requested display is unavailable. Check context for active displays.")
         }
         let bounds = CGDisplayBounds(display)
-        let target: WindowEntry?
-        if windowId != nil {
-            guard let selected, selected.bounds.intersects(bounds) else {
-                throw Failure("The selected window is unavailable on this display. Use context to select a window.")
-            }
-            target = selected
-        } else {
-            target = selectTop ? entries.first { $0.bounds.intersects(bounds) } : nil
-        }
+        let target = selectTop ? WindowList.onScreen().first { $0.bounds.intersects(bounds) } : nil
         return try Screen(display: display, bounds: bounds, application: 0, target: target)
+    }
+
+    private static func isUsable(_ display: CGDirectDisplayID) -> Bool {
+        CGDisplayIsActive(display) != 0 && CGDisplayMirrorsDisplay(display) == kCGNullDirectDisplay
+    }
+
+    /// The requested display while it still shows part of the window, otherwise the one that does.
+    private static func home(of window: CGRect, preferring requested: CGDirectDisplayID?) -> CGDirectDisplayID {
+        if let requested, isUsable(requested), CGDisplayBounds(requested).intersects(window) { return requested }
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        CGGetActiveDisplayList(UInt32(ids.count), &ids, &count)
+        let displays = ids.prefix(Int(count)).filter(isUsable)
+        let center = CGPoint(x: window.midX, y: window.midY)
+        return displays.first { CGDisplayBounds($0).contains(center) }
+            ?? displays.first { CGDisplayBounds($0).intersects(window) } ?? CGMainDisplayID()
     }
 
     @MainActor func refreshed() throws -> Screen {
         try Screen.current(display, windowId: target?.id)
     }
 
-    func inputTarget(frontmost: pid_t?) throws -> WindowEntry {
+    /// Inspect a window that may be moving. Dragging it delays the result instead of failing the call.
+    @MainActor static func observing<Result>(_ screen: () throws -> Screen, _ inspect: (Screen) throws -> Result) throws -> Result {
+        let deadline = Date(timeIntervalSinceNow: 3)
+        while true {
+            let before = try screen()
+            let result = try inspect(before)
+            if try before.refreshed().frame == before.frame { return result }
+            guard Date() < deadline else {
+                throw Failure("The window kept moving or resizing. Inspect it again in a moment.")
+            }
+            ComputerUse.pump(for: 0.1)
+        }
+    }
+
+    /// Where the observed window is now. It may have moved, or been covered or hidden. Pointer input
+    /// also needs the observed size, because resizing moves the contents under the coordinates.
+    func located(_ found: WindowEntry?, anySize: Bool = false) throws -> WindowEntry {
         guard let target, target.pid > 0 else {
             throw Failure("Select a window with open_app or context and windowId first.")
         }
-        guard frontmost != nil else {
-            throw Failure("Cannot identify the frontmost app. Inspect the desktop again.")
+        guard let found, found.id == target.id, found.pid == target.pid else {
+            throw Failure("The selected window was closed. Use context to select a window.")
         }
-        return target
+        guard anySize || found.sameSize(as: target) else {
+            throw Failure("The selected window was resized. Inspect it again for new coordinates.")
+        }
+        return found
     }
 
-    @MainActor func checkedTarget() throws -> WindowEntry {
-        ComputerUse.pump(for: 0)
-        guard try refreshed().frame == frame else {
-            throw Failure("The display or target window changed. Inspect it again.")
-        }
-        return try inputTarget(frontmost: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+    func liveTarget(anySize: Bool = false) throws -> WindowEntry {
+        try located(target.flatMap { WindowList.find($0.id) }, anySize: anySize)
     }
 
-    func checkKeyboardTarget(_ focusedWindow: CGRect?) throws {
-        guard let target, Accessibility.sameFrame(focusedWindow, target.bounds) else {
-            throw Failure("Cannot confirm keyboard focus in the selected window. Inspect the app again.")
-        }
+    /// An observed point, carried along with the window.
+    func carry(_ point: CGPoint, to live: WindowEntry) -> CGPoint {
+        guard let target else { return point }
+        return CGPoint(x: point.x + live.bounds.minX - target.bounds.minX, y: point.y + live.bounds.minY - target.bounds.minY)
     }
 
     struct Position: Encodable, Hashable {

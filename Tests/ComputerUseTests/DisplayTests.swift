@@ -38,8 +38,6 @@ struct DisplayTests {
         #expect(left.center(of: split) == Screen.Position(x: 1350, y: 405))
         let other = CGRect(x: 0, y: 0, width: 512, height: 512)
         #expect(DesktopContext.Window(windowId: 7, app: "Other", title: nil, bounds: other, on: left, selected: 8) == nil)
-        #expect(throws: Failure.self) { try left.checkKeyboardTarget(other) }
-        #expect(throws: Failure.self) { try left.checkKeyboardTarget(left.bounds) }
     }
 
     @Test func rearrangementOrWrongDisplayInvalidatesInput() throws {

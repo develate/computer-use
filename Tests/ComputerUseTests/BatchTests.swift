@@ -120,6 +120,15 @@ struct BatchTests {
         #expect((220..<290).contains(label.y))
         #expect(labels.crop == crop)
 
+        // Recognition works on a sharper capture but reports the same coordinates.
+        let sharp = try #require(CGContext(data: nil, width: 1200, height: 600, bitsPerComponent: 8, bytesPerRow: 0,
+                                           space: CGColorSpaceCreateDeviceRGB(),
+                                           bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        sharp.draw(part, in: CGRect(x: 0, y: 0, width: 1200, height: 600))
+        let detailed = try Snapshot(screen: screen, capture: #require(sharp.makeImage()), readText: true, query: "compose", crop: crop)
+        let same = try #require(detailed.labels?.first)
+        #expect(abs(same.x - label.x) < 8 && abs(same.y - label.y) < 8)
+
         let picture = try Snapshot(screen: screen, capture: part, readText: false, crop: crop)
         #expect(picture.width == screen.width)
         let decoded = try #require(picture.image.flatMap { CGImageSourceCreateWithData($0 as CFData, nil) })

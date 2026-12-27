@@ -1,32 +1,5 @@
 import AppKit
 
-/// An on-screen application window from Window Server, front to back.
-struct WindowEntry: Equatable {
-    let id: CGWindowID
-    let pid: pid_t
-    let app: String
-    let title: String?
-    let bounds: CGRect
-}
-
-enum WindowList {
-    static func onScreen() -> [WindowEntry] {
-        let entries = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                 kCGNullWindowID) as? [[String: Any]] ?? []
-        return entries.compactMap { entry in
-            guard entry[kCGWindowLayer as String] as? Int == 0,
-                  let id = entry[kCGWindowNumber as String] as? CGWindowID, id != 0,
-                  let pid = entry[kCGWindowOwnerPID as String] as? pid_t,
-                  let app = entry[kCGWindowOwnerName as String] as? String,
-                  let dictionary = entry[kCGWindowBounds as String] as? NSDictionary,
-                  let bounds = CGRect(dictionaryRepresentation: dictionary),
-                  bounds.width > 10, bounds.height > 10,
-                  (entry[kCGWindowAlpha as String] as? Double ?? 1) > 0 else { return nil }
-            return WindowEntry(id: id, pid: pid, app: app, title: entry[kCGWindowName as String] as? String, bounds: bounds)
-        }
-    }
-}
-
 /// The selected window stays the same even if other apps move in front of it.
 struct ControlState: Encodable {
     let frame: String
@@ -38,6 +11,8 @@ struct ControlState: Encodable {
     let scope: Scope?
     let controls: [DesktopContext.Control]
     let truncated: Bool
+    /// True while the user hid or minimized the window or works in another Space. Controls still respond.
+    let hidden: Bool?
 
     struct Scope: Encodable, Equatable {
         let windowId: CGWindowID
@@ -59,8 +34,9 @@ struct ControlState: Encodable {
         windowId = target?.id
         controlsApp = target?.app
         scope = target.map(Scope.init)
+        hidden = target?.onScreen == false ? true : nil
         if AXIsProcessTrusted(), let target {
-            let inspection = Accessibility.inspect(application: target.pid, window: target.bounds, screen: screen, query: query)
+            let inspection = Accessibility.inspect(target, screen: screen, query: query)
             controls = inspection.controls
             truncated = inspection.truncated
         } else {
@@ -86,6 +62,7 @@ struct DesktopContext: Encodable {
     let accessibility, screenRecording: Bool?
     let controls: [Control]
     let truncated: Bool
+    let hidden: Bool?
 
     struct Window: Encodable {
         let windowId: CGWindowID
@@ -93,16 +70,20 @@ struct DesktopContext: Encodable {
         let app: String
         let title: String?
         let x, y: Int?
+        /// Hidden, minimized or on another Space. It can still be selected.
+        let hidden: Bool?
 
-        init?(windowId: CGWindowID, app: String, title: String?, bounds: CGRect, on screen: Screen, selected: CGDirectDisplayID) {
+        init?(windowId: CGWindowID, app: String, title: String?, bounds: CGRect, on screen: Screen, selected: CGDirectDisplayID,
+              hidden: Bool = false) {
             guard let center = screen.center(of: bounds) else { return nil }
             display = screen.display
             self.windowId = windowId
             self.app = String(app.prefix(64))
             self.title = DesktopContext.compact(title, limit: 110)
             // Window discovery spans displays. Only this observation's display can take input.
-            x = screen.display == selected ? center.x : nil
-            y = screen.display == selected ? center.y : nil
+            x = screen.display == selected && !hidden ? center.x : nil
+            y = screen.display == selected && !hidden ? center.y : nil
+            self.hidden = hidden ? true : nil
         }
     }
 
@@ -163,7 +144,7 @@ struct DesktopContext: Encodable {
         } else {
             focusedDisplay = nil
         }
-        let entries = WindowList.onScreen()
+        let entries = WindowList.onScreen() + WindowList.offScreen()
         var windows: [Window] = []
         var clipped = false
         for entry in entries where Self.matches(query, entry.app, entry.title) {
@@ -173,7 +154,7 @@ struct DesktopContext: Encodable {
                     break
                 }
                 if let window = Window(windowId: entry.id, app: entry.app, title: entry.title, bounds: entry.bounds, on: device,
-                                       selected: screen.display) {
+                                       selected: screen.display, hidden: !entry.onScreen) {
                     windows.append(window)
                 }
             }
@@ -188,6 +169,7 @@ struct DesktopContext: Encodable {
         controlsApp = state.controlsApp
         scope = state.scope
         controls = state.controls
+        hidden = state.hidden
         truncated = clipped || state.truncated
     }
 }

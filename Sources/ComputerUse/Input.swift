@@ -13,8 +13,7 @@ enum Input: Equatable {
     // position. The latter setter is private. Resolve it at runtime and fail closed
     // if unavailable, leaving AXPress and the virtual cursor independent of it.
     private typealias SetWindowLocation = @convention(c) (CGEvent, CGPoint) -> Void
-    private static let setWindowLocation = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGEventSetWindowLocation")
-        .map { unsafeBitCast($0, to: SetWindowLocation.self) }
+    private static let setWindowLocation = WindowList.symbol("CGEventSetWindowLocation", as: SetWindowLocation.self)
 
     private static func route(_ event: CGEvent, to target: WindowEntry) throws {
         event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(target.pid))
@@ -104,41 +103,58 @@ enum Input: Equatable {
         let cursor = try CursorChannel.openForWriting()
         defer { try? cursor?.close() }
         if case .move(let point) = self {
-            try CursorChannel.publish(point, to: cursor)
+            let live = screen.target == nil ? nil : try screen.liveTarget()
+            try CursorChannel.publish(live.map { screen.carry(point, to: $0) } ?? point, to: cursor)
             return
         }
 
-        let target = try screen.checkedTarget()
+        guard let target = screen.target else { return _ = try screen.liveTarget() }
         let events = try events(for: target)
         guard CGPreflightPostEventAccess() else {
             _ = CGRequestPostEventAccess()
             throw Failure("Allow Accessibility in System Settings → Privacy & Security, then retry.")
         }
+        var live = target
+        var typed = 0
         for (event, delay) in events {
             // Validate each new press, but always release a button or key already down.
             switch event.type {
             case .keyDown:
-                try screen.checkKeyboardTarget(Accessibility.keyboardWindow(target.pid))
-                _ = try screen.checkedTarget()
+                do {
+                    try Accessibility.focus(screen.liveTarget(anySize: true))
+                } catch let failure as Failure where typed > 0 {
+                    // Typing the whole text again would repeat what already arrived.
+                    throw Failure("\(failure.error) Only the first \(typed) UTF-16 units were typed.")
+                }
             case .leftMouseDown, .rightMouseDown, .scrollWheel:
-                _ = try screen.checkedTarget()
+                live = try screen.liveTarget()
             case .mouseMoved:
-                try CursorChannel.publish(event.location, to: cursor)
+                live = try screen.liveTarget()
+                if live.onScreen { try CursorChannel.publish(screen.carry(event.location, to: live), to: cursor) }
                 continue
             case .leftMouseDragged:
                 do {
-                    _ = try screen.checkedTarget()
+                    live = try screen.liveTarget()
                 } catch {
                     // End an interrupted drag here instead of dragging through the remaining path.
                     event.type = .leftMouseUp
                     event.postToPid(target.pid)
                     throw error
                 }
-                try? CursorChannel.publish(event.location, to: cursor)
+                if live.onScreen { try? CursorChannel.publish(screen.carry(event.location, to: live), to: cursor) }
             default:
                 break
             }
+            if event.type != .keyDown, event.type != .keyUp, live.bounds.origin != target.bounds.origin {
+                event.location = screen.carry(event.location, to: live)
+                try Self.route(event, to: live)
+            }
             event.postToPid(target.pid)
+            if event.type == .keyUp, case .type = self {
+                var length = 0
+                event.keyboardGetUnicodeString(maxStringLength: 0, actualStringLength: &length, unicodeString: nil)
+                typed += length
+            }
             if delay > 0 { Thread.sleep(forTimeInterval: delay) }
         }
     }

@@ -30,7 +30,9 @@ struct Snapshot: Encodable {
     }
 
     init(screen: Screen, capture: CGImage, readText: Bool, query: String? = nil, crop: Region? = nil) throws {
-        guard capture.width == (crop?.width ?? screen.width), capture.height == (crop?.height ?? screen.height) else {
+        let size = (width: crop?.width ?? screen.width, height: crop?.height ?? screen.height)
+        let detail = capture.width / size.width
+        guard detail > 0, capture.width == size.width * detail, capture.height == size.height * detail else {
             throw Failure("The display resolution changed. Capture the screen again.")
         }
         display = screen.display
@@ -49,7 +51,7 @@ struct Snapshot: Encodable {
                 guard let candidate = observation.topCandidates(1).first,
                       DesktopContext.matches(query, candidate.string) else { return nil }
                 return Label(text: candidate.string, box: observation.boundingBox,
-                             width: picture.width, height: picture.height,
+                             width: size.width, height: size.height,
                              offsetX: crop?.x ?? 0, offsetY: crop?.y ?? 0)
             }
             labels = Array(matches.prefix(120))
@@ -86,7 +88,7 @@ extension Screen {
             _ = CGRequestScreenCaptureAccess()
             throw Failure("Allow Screen Recording in System Settings → Privacy & Security, then restart the app and retry.")
         }
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: !window || self.target?.onScreen != false)
         guard let target = content.displays.first(where: { $0.displayID == display }) else {
             throw Failure("The requested display is unavailable. Check context for active displays.")
         }
@@ -109,12 +111,17 @@ extension Screen {
             let overlays = content.windows.filter { $0.title == CursorOverlay.title }
             filter = SCContentFilter(display: target, excludingWindows: overlays)
         }
-        config.width = crop?.width ?? width
-        config.height = crop?.height ?? height
+        // Small interface text is unreadable at the scale of a screenshot. Recognition never leaves the Mac.
+        let detail = readText ? 2 : 1
+        config.width = (crop?.width ?? width) * detail
+        config.height = (crop?.height ?? height) * detail
         config.showsCursor = false
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-        guard try refreshed().frame == frame else {
-            throw Failure("The selected window or display changed. Capture again.")
+        // A window image does not depend on where the window is. Only a new size makes it wrong.
+        if window {
+            _ = try liveTarget()
+        } else if try refreshed().frame != frame {
+            throw Failure("The display changed. Capture again.")
         }
         return try Snapshot(screen: self, capture: image, readText: readText, query: query, crop: crop)
     }

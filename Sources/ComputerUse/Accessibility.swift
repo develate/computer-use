@@ -1,5 +1,4 @@
-import ApplicationServices
-import Foundation
+import AppKit
 
 enum Accessibility {
     private static let roles: Set<String> = [
@@ -54,10 +53,84 @@ enum Accessibility {
         return matches.count == 1 ? matches.first : nil
     }
 
-    static func keyboardWindow(_ application: pid_t) -> CGRect? {
-        guard let rect = focusedWindow(application),
-              uniqueWindow(in: AXUIElementCreateApplication(application), matching: rect) != nil else { return nil }
-        return rect
+    private typealias GetWindow = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+    private typealias CreateElement = @convention(c) (CFData) -> Unmanaged<AXUIElement>?
+    private static let getWindow = WindowList.symbol("_AXUIElementGetWindow", as: GetWindow.self)
+    private static let createElement = WindowList.symbol("_AXUIElementCreateWithRemoteToken", as: CreateElement.self)
+
+    static func windowID(of element: AXUIElement) -> CGWindowID? {
+        var id: CGWindowID = 0
+        guard let getWindow, getWindow(element, &id) == .success, id != 0 else { return nil }
+        return id
+    }
+
+    /// The accessibility window for a Window Server entry. IDs tell apart windows of equal size and stay
+    /// valid while the user moves one. Geometry is the fallback when macOS reports no IDs.
+    static func window(_ entry: WindowEntry) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(entry.pid)
+        let windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        if let match = windows.first(where: { windowID(of: $0) == entry.id }) { return match }
+        if windows.contains(where: { windowID(of: $0) != nil }) || windows.isEmpty, let match = remoteWindow(entry) { return match }
+        return windows.contains { windowID(of: $0) != nil } ? nil : uniqueWindow(in: app, matching: entry.bounds)
+    }
+
+    /// Apps leave windows on other Spaces out of their window list. Their elements still answer when
+    /// addressed directly, so try the app's first element numbers for a short time.
+    private static func remoteWindow(_ entry: WindowEntry) -> AXUIElement? {
+        guard let createElement, getWindow != nil else { return nil }
+        let deadline = ContinuousClock.now + .milliseconds(250)
+        var token = Data(count: 20)
+        token.replaceSubrange(0..<4, with: withUnsafeBytes(of: entry.pid) { Data($0) })
+        token.replaceSubrange(8..<12, with: withUnsafeBytes(of: Int32(0x636f_636f)) { Data($0) })
+        for number in UInt64(0)..<2000 where ContinuousClock.now < deadline {
+            token.replaceSubrange(12..<20, with: withUnsafeBytes(of: number) { Data($0) })
+            guard let element = createElement(token as CFData)?.takeRetainedValue(), windowID(of: element) == entry.id,
+                  attribute(element, kAXRoleAttribute) as? String == kAXWindowRole else { continue }
+            return element
+        }
+        return nil
+    }
+
+    /// Whether the app would hand keystrokes to this window or to a sheet attached to it.
+    static func hasKeyboard(_ entry: WindowEntry) -> Bool {
+        guard let focus = attribute(AXUIElementCreateApplication(entry.pid), kAXFocusedWindowAttribute),
+              CFGetTypeID(focus) == AXUIElementGetTypeID() else { return false }
+        let window = focus as! AXUIElement
+        let id = windowID(of: window)
+        // Without IDs, two windows of the same size cannot be told apart. Never guess between them.
+        if id == nil, uniqueWindow(in: AXUIElementCreateApplication(entry.pid), matching: entry.bounds) == nil { return false }
+        if entry.matches(id: id, bounds: bounds(of: window)) { return true }
+        guard attribute(window, kAXRoleAttribute) as? String == kAXSheetRole,
+              let parent = attribute(window, kAXParentAttribute), CFGetTypeID(parent) == AXUIElementGetTypeID() else { return false }
+        return windowID(of: parent as! AXUIElement) == entry.id
+    }
+
+    /// Point the app's keyboard focus at the window without activating the app or raising the window.
+    @MainActor static func focus(_ entry: WindowEntry) throws {
+        guard AXIsProcessTrusted() else {
+            throw Failure("Allow Accessibility in System Settings → Privacy & Security, then retry.")
+        }
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.2)
+        if hasKeyboard(entry) { return }
+        ComputerUse.pump(for: 0)
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier != entry.pid else {
+            throw Failure("The user is working in another window of this app, so its keyboard focus stays there. "
+                + "Use press, or type with an element id.")
+        }
+        if let window = window(entry) {
+            AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+            if wait(for: 0.4, until: { hasKeyboard(entry) }) { return }
+        }
+        throw Failure("The app did not move keyboard focus to the selected window. Use press, or type with an element id.")
+    }
+
+    @MainActor static func wait(for seconds: TimeInterval, until condition: () -> Bool) -> Bool {
+        let deadline = Date(timeIntervalSinceNow: seconds)
+        while !condition() {
+            guard Date() < deadline else { return false }
+            ComputerUse.pump(for: 0.02)
+        }
+        return true
     }
 
     /// Child indices from `root` to `element`, so a later process can find the same control again.
@@ -80,16 +153,17 @@ enum Accessibility {
     }
 
     /// Keep a slow app or a large web page from spending the whole tool timeout.
-    static func inspect(application: pid_t, window: CGRect, screen: Screen, query: String?)
+    static func inspect(_ target: WindowEntry, screen: Screen, query: String?)
         -> (controls: [DesktopContext.Control], truncated: Bool) {
         let deadline = ContinuousClock.now + .milliseconds(850)
-        let app = AXUIElementCreateApplication(application)
+        let app = AXUIElementCreateApplication(target.pid)
+        let window = target.bounds
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.08)
-        guard let root = uniqueWindow(in: app, matching: window) else { return ([], false) }
+        guard let root = Self.window(target) else { return ([], false) }
 
         var controls: [DesktopContext.Control] = []
         var queue: [(element: AXUIElement, path: [Int]?)] = [(root, [])]
-        if application == screen.application, let focus = attribute(app, kAXFocusedUIElementAttribute),
+        if let focus = attribute(app, kAXFocusedUIElementAttribute),
            CFGetTypeID(focus) == AXUIElementGetTypeID() {
             let element = focus as! AXUIElement
             if let path = path(of: element, in: root) {

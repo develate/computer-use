@@ -35,6 +35,25 @@ struct Screen: Equatable {
         return "\(base)-\(target.id)-\(rect.minX),\(rect.minY),\(rect.width),\(rect.height)"
     }
 
+    /// The geometry an earlier result described. Coordinates are read against it, so the user can move
+    /// the window, or unplug its display, between an observation and the input that follows.
+    static func observed(_ frame: String?) throws -> Screen {
+        let stale = Failure("Capture the screen again and use its frame.")
+        guard let frame, frame.count <= 200, let match = frame.wholeMatch(
+            of: /(\d+)-(-?\d+),(-?\d+)-(\d+)x(\d+)-(\d+)(?:-(\d+)-(-?[\d.]+),(-?[\d.]+),([\d.]+),([\d.]+))?/
+        )?.output, let display = CGDirectDisplayID(match.1), let pid = pid_t(match.6),
+              let x = Double(match.2), let y = Double(match.3), let width = Double(match.4), let height = Double(match.5) else {
+            throw stale
+        }
+        var target: WindowEntry?
+        if let id = match.7 {
+            guard let id = CGWindowID(id), let left = match.8.flatMap({ Double($0) }), let top = match.9.flatMap({ Double($0) }),
+                  let across = match.10.flatMap({ Double($0) }), let down = match.11.flatMap({ Double($0) }) else { throw stale }
+            target = WindowEntry(id: id, pid: pid, app: "", title: nil, bounds: CGRect(x: left, y: top, width: across, height: down))
+        }
+        return try Screen(display: display, bounds: CGRect(x: x, y: y, width: width, height: height), application: pid, target: target)
+    }
+
     func point(_ x: Int?, _ y: Int?) throws -> CGPoint {
         guard let x, let y, (0..<width).contains(x), (0..<height).contains(y) else {
             throw Failure("Use coordinates within the \(width) × \(height) screenshot, starting at (0, 0).")
@@ -67,6 +86,16 @@ struct Request: Decodable {
     let windowId: CGWindowID?
     let element: ControlRef?
     let actions: [Request]?
+
+    /// What the caller saw when it chose this input.
+    func observedScreen() throws -> Screen {
+        let screen = try Screen.observed(frame)
+        guard windowId == nil || windowId == screen.target?.id else {
+            throw Failure("The frame belongs to another window. Use the frame from the latest result.")
+        }
+        try checkFrame(on: screen)
+        return screen
+    }
 
     func checkFrame(on screen: Screen) throws {
         guard frame == screen.frame, display == nil || display == screen.display else {
@@ -107,6 +136,13 @@ struct Request: Decodable {
                 throw Failure("The control belongs to another window. Inspect the target again.")
             }
             return (.press(element), waited)
+        case .type where element != nil:
+            guard let element, case .type(let text) = try gesture(on: screen) else { throw Failure("Expected text to type.") }
+            try element.validate()
+            if let target = screen.target, !element.belongs(to: target) {
+                throw Failure("The control belongs to another window. Inspect the target again.")
+            }
+            return (.enter(text, element), waited)
         case .wait:
             guard let ms, (50...3000).contains(ms) else { throw Failure("Wait between 50 and 3000 ms.") }
             let total = waited + TimeInterval(ms) / 1000
@@ -158,6 +194,7 @@ struct Request: Decodable {
 enum Step: Equatable {
     case input(Input)
     case press(ControlRef)
+    case enter(String, ControlRef)
     case wait(TimeInterval)
 
     @MainActor func perform(on screen: Screen) throws {
@@ -166,6 +203,8 @@ enum Step: Equatable {
             try input.post(on: screen)
         case .press(let element):
             try Accessibility.press(element, on: screen)
+        case .enter(let text, let element):
+            try Accessibility.enter(text, into: element, on: screen)
         case .wait(let seconds):
             ComputerUse.pump(for: seconds)
         }

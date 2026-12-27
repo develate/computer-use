@@ -25,7 +25,7 @@ struct ControlRef: Codable, Equatable {
     }
 
     func belongs(to target: WindowEntry) -> Bool {
-        pid == target.pid && (windowId == nil || windowId == target.id) && Accessibility.sameFrame(bounds, target.bounds)
+        pid == target.pid && target.matches(id: windowId, bounds: bounds)
     }
 
     var bounds: CGRect {
@@ -50,15 +50,14 @@ struct ControlRef: Codable, Equatable {
 
 extension Accessibility {
     /// Follow the stored path, or find the same control elsewhere in its window when siblings shifted.
-    static func resolve(_ element: ControlRef, near point: CGPoint? = nil) throws -> AXUIElement {
+    static func resolve(_ element: ControlRef, in window: WindowEntry, near point: CGPoint? = nil) throws -> AXUIElement {
         try element.validate()
         guard AXIsProcessTrusted() else {
             throw Failure("Allow Accessibility in System Settings → Privacy & Security, then retry.")
         }
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.2)
-        let app = AXUIElementCreateApplication(element.pid)
-        guard let root = uniqueWindow(in: app, matching: element.bounds) else {
-            throw Failure("Cannot uniquely identify the control's window. Inspect again.")
+        guard let root = Self.window(window) else {
+            throw Failure("Cannot identify the control's window. Inspect again.")
         }
         var node: AXUIElement? = root
         for index in try element.indices() {
@@ -109,35 +108,89 @@ extension Accessibility {
         return best?.node
     }
 
-    /// Press through Accessibility when the control supports it, otherwise click its center.
-    @MainActor static func press(_ element: ControlRef, on screen: Screen) throws {
-        let target = try screen.checkedTarget()
-        guard element.belongs(to: target) else {
+    /// Find the control in the window's current place and check that it can be used.
+    @MainActor private static func locate(_ element: ControlRef, on screen: Screen)
+        throws -> (node: AXUIElement, center: CGPoint, window: WindowEntry) {
+        let live = try screen.liveTarget(anySize: true)
+        guard let observed = screen.target, element.belongs(to: observed) else {
             throw Failure("The control belongs to another window. Inspect the target again.")
         }
-        let node = try resolve(element, near: try? screen.point(element.x, element.y))
-        guard let rect = bounds(of: node)?.intersection(target.bounds).intersection(screen.bounds), !rect.isEmpty else {
-            throw Failure("The element is not on the frame's display. Inspect its display first.")
+        let point = (try? screen.point(element.x, element.y)).map { screen.carry($0, to: live) }
+        let node = try resolve(element, in: live, near: point)
+        guard let rect = bounds(of: node)?.intersection(live.bounds), !rect.isEmpty else {
+            throw Failure("The element is outside the visible part of its window. Scroll to it and inspect again.")
         }
         guard attribute(node, kAXEnabledAttribute) as? Bool != false else {
             throw Failure("The element is disabled.")
         }
-        let center = CGPoint(x: rect.midX, y: rect.midY)
+        return (node, CGPoint(x: rect.midX, y: rect.midY), live)
+    }
+
+    /// Press through Accessibility when the control supports it, otherwise click its center.
+    @MainActor static func press(_ element: ControlRef, on screen: Screen) throws {
+        let (node, center, live) = try locate(element, on: screen)
         var names: CFArray?
         let pressable = AXUIElementCopyActionNames(node, &names) == .success
             && (names as? [String])?.contains(kAXPressAction) == true
         guard pressable else {
-            try Input.click(center, right: false, count: 1).post(on: screen)
+            let current = try Screen(display: screen.display, bounds: screen.bounds, application: 0, target: live)
+            try Input.click(center, right: false, count: 1).post(on: current)
             return
         }
         // Keep the violet pointer truthful even though no mouse event is posted.
-        let cursor = try CursorChannel.openForWriting()
-        defer { try? cursor?.close() }
-        try CursorChannel.publish(center, to: cursor)
-        _ = try screen.checkedTarget()
-        guard AXUIElementPerformAction(node, kAXPressAction as CFString) == .success else {
+        try show(center, in: live)
+        let result = AXUIElementPerformAction(node, kAXPressAction as CFString)
+        // A control that opens a menu or modal answers only after it closes. The press did arrive.
+        guard result == .success || result == .cannotComplete else {
             throw Failure("The app did not accept the press. Click the element's coordinates instead.")
         }
+    }
+
+    @MainActor private static func show(_ point: CGPoint, in window: WindowEntry) throws {
+        let cursor = try CursorChannel.openForWriting()
+        defer { try? cursor?.close() }
+        // A pointer over whatever covers a hidden window would only mislead the user.
+        if window.onScreen { try CursorChannel.publish(point, to: cursor) }
+    }
+
+    /// Type into a control. Keystrokes when the window can take them, otherwise insert the text through
+    /// Accessibility, which leaves the user's focus alone even in another window of the same app.
+    @MainActor static func enter(_ text: String, into element: ControlRef, on screen: Screen) throws {
+        let (node, center, live) = try locate(element, on: screen)
+        try show(center, in: live)
+        if (try? focus(live)) != nil {
+            if attribute(node, kAXFocusedAttribute) as? Bool != true {
+                AXUIElementSetAttributeValue(node, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                // Focusing a field can select its text, which the first keystroke would replace.
+                if wait(for: 0.3, until: { attribute(node, kAXFocusedAttribute) as? Bool == true }) { moveToEnd(node) }
+            }
+            if attribute(node, kAXFocusedAttribute) as? Bool == true {
+                try Input.type(text).post(on: screen)
+                return
+            }
+        }
+        guard insert(text, into: node) else {
+            throw Failure("The control did not accept text. Click it first, then type without an element.")
+        }
+    }
+
+    private static func moveToEnd(_ node: AXUIElement) {
+        guard let count = attribute(node, kAXNumberOfCharactersAttribute) as? Int else { return }
+        var range = CFRange(location: count, length: 0)
+        guard let value = AXValueCreate(.cfRange, &range) else { return }
+        AXUIElementSetAttributeValue(node, kAXSelectedTextRangeAttribute as CFString, value)
+    }
+
+    /// Reports success only when the length changed, so a silently ignored insert is not taken for typing.
+    @MainActor private static func insert(_ text: String, into node: AXUIElement) -> Bool {
+        guard let before = attribute(node, kAXNumberOfCharactersAttribute) as? Int else { return false }
+        let changed = { attribute(node, kAXNumberOfCharactersAttribute) as? Int != before }
+        moveToEnd(node)
+        if AXUIElementSetAttributeValue(node, kAXSelectedTextAttribute as CFString, text as CFString) == .success,
+           wait(for: 0.3, until: changed) { return true }
+        // Replacing the whole value equals typing only while the field is empty.
+        return before == 0 && AXUIElementSetAttributeValue(node, kAXValueAttribute as CFString, text as CFString) == .success
+            && wait(for: 0.3, until: changed)
     }
 
     static func sameFrame(_ rect: CGRect?, _ other: CGRect) -> Bool {

@@ -45,7 +45,7 @@ enum AppLauncher {
 
     struct Opened: Encodable {
         let opened: String
-        /// True when the user has the app in front. Input is blocked in that case.
+        /// True when the user has the app in front.
         let active: Bool
         let state: ControlState
 
@@ -62,26 +62,32 @@ enum AppLauncher {
     @MainActor static func open(_ request: Request) async throws -> Opened {
         let name = try validate(request.app)
         let url = try locate(name)
-        let app: NSRunningApplication
-        if let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleURL == url }) {
-            app = running
-        } else {
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.activates = false
-            app = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
-        }
+        let foreground = Foreground()
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        let running = NSWorkspace.shared.runningApplications.first { $0.bundleURL == url }
+        // Opening a running app asks it for a new window, so only do that when it has none.
+        let app = if let running, window(of: running.processIdentifier, on: nil) != nil { running }
+            else { try await NSWorkspace.shared.openApplication(at: url, configuration: configuration) }
 
         let deadline = Date(timeIntervalSinceNow: 5)
         repeat {
-            ComputerUse.pump(for: 0.1)
-            if let window = WindowList.onScreen().first(where: { entry in
-                entry.pid == app.processIdentifier && (request.display.map { entry.bounds.intersects(CGDisplayBounds($0)) } ?? true)
-            }) {
-                let screen = try Screen.current(request.display, windowId: window.id)
-                guard screen.application == app.processIdentifier else { break }
-                return Opened(opened: app.localizedName ?? name, active: app.isActive, state: ControlState(screen: screen))
+            foreground.settle(0.1, target: app.processIdentifier)
+            if let window = window(of: app.processIdentifier, on: request.display) {
+                let state = try Screen.observing {
+                    try Screen.current(request.display, windowId: window.id)
+                } _: { ControlState(screen: $0) }
+                return Opened(opened: app.localizedName ?? name, active: app.isActive, state: state)
             }
         } while Date() < deadline && !app.isTerminated
-        throw Failure("No on-screen window for \(name) was found. Check context for available windows.")
+        throw Failure("\(name) has no window\(request.display == nil ? "" : " on this display"). Check context for available windows.")
+    }
+
+    /// A visible window first, then one the user hid, minimized or left on another Space.
+    private static func window(of pid: pid_t, on display: CGDirectDisplayID?) -> WindowEntry? {
+        let suits = { (entry: WindowEntry) in
+            entry.pid == pid && display.map { entry.bounds.intersects(CGDisplayBounds($0)) } ?? true
+        }
+        return WindowList.onScreen().first(where: suits) ?? WindowList.offScreen().first(where: suits)
     }
 }

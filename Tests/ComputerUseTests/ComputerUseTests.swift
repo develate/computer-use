@@ -69,6 +69,10 @@ struct ComputerUseTests {
             parts.append(String(decoding: chars.prefix(length), as: UTF16.self))
         }
         #expect(parts == ["1234567890123456789", "😀é"])
+        // A partly typed text reports its progress, which needs the length alone.
+        var length = 0
+        text[1].event.keyboardGetUnicodeString(maxStringLength: 0, actualStringLength: &length, unicodeString: nil)
+        #expect(length == 19)
     }
 
     @Test func textRecognitionFiltersSyntheticLabelsOnDevice() throws {
