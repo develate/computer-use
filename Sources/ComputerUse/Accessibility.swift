@@ -70,8 +70,43 @@ enum Accessibility {
         let app = AXUIElementCreateApplication(entry.pid)
         let windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
         if let match = windows.first(where: { windowID(of: $0) == entry.id }) { return match }
+        // Window Server lists a sheet as a window of its own. The app only reports it inside its parent.
+        for window in windows.prefix(24) {
+            if let match = sheets(of: window).first(where: { windowID(of: $0.element) == entry.id }) { return match.element }
+        }
         if windows.contains(where: { windowID(of: $0) != nil }) || windows.isEmpty, let match = remoteWindow(entry) { return match }
         return windows.contains { windowID(of: $0) != nil } ? nil : uniqueWindow(in: app, matching: entry.bounds)
+    }
+
+    static func children(of element: AXUIElement, limit: Int) -> [AXUIElement] {
+        var children: CFArray?
+        guard AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, 0, limit, &children) == .success else {
+            return []
+        }
+        return children as? [AXUIElement] ?? []
+    }
+
+    static func pid(of element: AXUIElement) -> pid_t {
+        var pid: pid_t = 0
+        AXUIElementGetPid(element, &pid)
+        return pid
+    }
+
+    /// Whether the entry is a sheet or has one attached.
+    static func hasSheetGroup(_ entry: WindowEntry) -> Bool {
+        guard AXIsProcessTrusted(), let window = window(entry) else { return false }
+        return attribute(window, kAXRoleAttribute) as? String == kAXSheetRole || !sheets(of: window).isEmpty
+    }
+
+    /// Sheets stacked on a window, front one last, with their child indices from the window.
+    static func sheets(of window: AXUIElement) -> [(element: AXUIElement, path: [Int])] {
+        var result: [(element: AXUIElement, path: [Int])] = []
+        while result.count < 4 {
+            let nodes = children(of: result.last?.element ?? window, limit: 64)
+            guard let index = nodes.firstIndex(where: { attribute($0, kAXRoleAttribute) as? String == kAXSheetRole }) else { break }
+            result.append((nodes[index], (result.last?.path ?? []) + [index]))
+        }
+        return result
     }
 
     /// Apps leave windows on other Spaces out of their window list. Their elements still answer when
@@ -100,9 +135,15 @@ enum Accessibility {
         // Without IDs, two windows of the same size cannot be told apart. Never guess between them.
         if id == nil, uniqueWindow(in: AXUIElementCreateApplication(entry.pid), matching: entry.bounds) == nil { return false }
         if entry.matches(id: id, bounds: bounds(of: window)) { return true }
-        guard attribute(window, kAXRoleAttribute) as? String == kAXSheetRole,
-              let parent = attribute(window, kAXParentAttribute), CFGetTypeID(parent) == AXUIElementGetTypeID() else { return false }
-        return windowID(of: parent as! AXUIElement) == entry.id
+        // A sheet can carry another one, such as Go to Folder in a save dialog.
+        var current = window
+        for _ in 0..<4 {
+            guard attribute(current, kAXRoleAttribute) as? String == kAXSheetRole,
+                  let parent = attribute(current, kAXParentAttribute), CFGetTypeID(parent) == AXUIElementGetTypeID() else { return false }
+            current = parent as! AXUIElement
+            if windowID(of: current) == entry.id { return true }
+        }
+        return false
     }
 
     /// Point the app's keyboard focus at the window without activating the app or raising the window.
@@ -163,6 +204,8 @@ enum Accessibility {
 
         var controls: [DesktopContext.Control] = []
         var queue: [(element: AXUIElement, path: [Int]?)] = [(root, [])]
+        // A sheet blocks what is behind it, so its controls come first.
+        if let sheet = sheets(of: root).last { queue.insert((sheet.element, sheet.path), at: 0) }
         if let focus = attribute(app, kAXFocusedUIElementAttribute),
            CFGetTypeID(focus) == AXUIElementGetTypeID() {
             let element = focus as! AXUIElement

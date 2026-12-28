@@ -33,6 +33,50 @@ enum Input: Equatable {
         setLocation(event, CGPoint(x: event.location.x - target.bounds.minX, y: event.location.y - target.bounds.minY))
     }
 
+    var points: [CGPoint] {
+        switch self {
+        case .click(let point, _, _), .move(let point), .scroll(let point, _): [point]
+        case .drag(let start, let end): [start, end]
+        case .type, .key: []
+        }
+    }
+
+    /// The same gesture with every point converted.
+    func mapped(_ convert: (CGPoint) -> CGPoint) -> Input {
+        switch self {
+        case .click(let point, let right, let count): .click(convert(point), right: right, count: count)
+        case .move(let point): .move(convert(point))
+        case .drag(let start, let end): .drag(convert(start), convert(end))
+        case .scroll(let point, let lines): .scroll(convert(point), lines)
+        case .type, .key: self
+        }
+    }
+
+    static func requireAccess() throws {
+        guard CGPreflightPostEventAccess() else {
+            _ = CGRequestPostEventAccess()
+            throw Failure("Allow Accessibility in System Settings → Privacy & Security, then retry.")
+        }
+    }
+
+    /// Hand input for an open or save dialog to the process that draws it. False when it is meant for the app.
+    @MainActor private func postToFilePanel(on screen: Screen, cursor: FileHandle?) throws -> Bool {
+        let live = try screen.liveTarget(anySize: points.isEmpty)
+        guard let panel = FilePanel.find(in: live) else { return false }
+        switch self {
+        case .type(let text):
+            try panel.type(text, on: screen)
+        case .key(let key):
+            try panel.press(key, on: screen)
+        default:
+            let input = mapped { screen.carry($0, to: live) }
+            guard panel.contains(input) else { return false }
+            if live.onScreen, let point = input.points.last { try CursorChannel.publish(point, to: cursor) }
+            try panel.point(input)
+        }
+        return true
+    }
+
     // Build the whole gesture before posting, including matching button/key ups.
     func events(for target: WindowEntry? = nil) throws -> [(event: CGEvent, delay: TimeInterval)] {
         var result: [(CGEvent, TimeInterval)] = []
@@ -110,10 +154,8 @@ enum Input: Equatable {
 
         guard let target = screen.target else { return _ = try screen.liveTarget() }
         let events = try events(for: target)
-        guard CGPreflightPostEventAccess() else {
-            _ = CGRequestPostEventAccess()
-            throw Failure("Allow Accessibility in System Settings → Privacy & Security, then retry.")
-        }
+        try Self.requireAccess()
+        if try postToFilePanel(on: screen, cursor: cursor) { return }
         var live = target
         var typed = 0
         for (event, delay) in events {

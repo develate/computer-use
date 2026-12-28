@@ -158,6 +158,7 @@ extension Accessibility {
     @MainActor static func enter(_ text: String, into element: ControlRef, on screen: Screen) throws {
         let (node, center, live) = try locate(element, on: screen)
         try show(center, in: live)
+        if let panel = FilePanel.find(in: live) { return try panel.type(text, into: node, on: screen) }
         if (try? focus(live)) != nil {
             if attribute(node, kAXFocusedAttribute) as? Bool != true {
                 AXUIElementSetAttributeValue(node, kAXFocusedAttribute as CFString, kCFBooleanTrue)
@@ -176,16 +177,34 @@ extension Accessibility {
 
     private static func moveToEnd(_ node: AXUIElement) {
         guard let count = attribute(node, kAXNumberOfCharactersAttribute) as? Int else { return }
-        var range = CFRange(location: count, length: 0)
+        select(CFRange(location: count, length: 0), in: node)
+    }
+
+    static func selectAll(_ node: AXUIElement) {
+        guard let count = attribute(node, kAXNumberOfCharactersAttribute) as? Int else { return }
+        select(CFRange(location: 0, length: count), in: node)
+    }
+
+    private static func selectionLength(_ node: AXUIElement) -> Int? {
+        guard let value = attribute(node, kAXSelectedTextRangeAttribute), CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+        var range = CFRange()
+        return AXValueGetValue(value as! AXValue, .cfRange, &range) ? range.length : nil
+    }
+
+    private static func select(_ selection: CFRange, in node: AXUIElement) {
+        var range = selection
         guard let value = AXValueCreate(.cfRange, &range) else { return }
         AXUIElementSetAttributeValue(node, kAXSelectedTextRangeAttribute as CFString, value)
     }
 
     /// Reports success only when the length changed, so a silently ignored insert is not taken for typing.
-    @MainActor private static func insert(_ text: String, into node: AXUIElement) -> Bool {
+    /// Without `atEnd` the text replaces the selection, as typing does.
+    @MainActor static func insert(_ text: String, into node: AXUIElement, atEnd: Bool = true) -> Bool {
         guard let before = attribute(node, kAXNumberOfCharactersAttribute) as? Int else { return false }
-        let changed = { attribute(node, kAXNumberOfCharactersAttribute) as? Int != before }
-        moveToEnd(node)
+        // Replacing a selection with text of the same length leaves the length as it was.
+        let sameLength = !atEnd && selectionLength(node) == text.utf16.count
+        let changed = { sameLength || attribute(node, kAXNumberOfCharactersAttribute) as? Int != before }
+        if atEnd { moveToEnd(node) }
         if AXUIElementSetAttributeValue(node, kAXSelectedTextAttribute as CFString, text as CFString) == .success,
            wait(for: 0.3, until: changed) { return true }
         // Replacing the whole value equals typing only while the field is empty.

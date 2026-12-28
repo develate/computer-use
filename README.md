@@ -23,6 +23,18 @@ You can keep using the Mac while an agent works. Computer never warps the pointe
 * If an action makes its app activate itself, the helper gives the foreground back to your app. A click or modifier key from you, such as Command-Tab, counts as your own switch and is left alone.
 * Pointer input stops with an error when the window was closed or resized, because the observed coordinates no longer fit. Pressing controls and typing continue after a resize.
 
+### File dialogs
+
+macOS draws open and save dialogs in a separate process, `openAndSavePanelService`. A background app does not pass keystrokes on to it, so the helper detects these dialogs and handles them itself:
+
+* Text for a field is inserted through Accessibility. Clicks and other keys go straight to the process that draws the dialog.
+* Typing a path that starts with `/` or `~/` opens Go to Folder and fills it in. This works without an element, and for the name field of a save dialog. `cmd+shift+g` opens the same sheet. Press `enter` to go there.
+* `enter` presses the default button, `escape` presses Cancel and `cmd+a` selects the focused field. Other Command and Control shortcuts return an error, because the dialog ignores them in the background.
+* A dialog that opened in the background accepts no focus until its first click. The helper clicks the file list or name field, which brings the app forward for about a tenth of a second. It then returns the foreground to your app. Other clicks in the dialog can do the same. Naming a file and pressing Save do not need this.
+* If the dialog asks whether to replace a file, press one of its buttons.
+
+A sheet's controls are listed before those of the window behind it. A sheet can also be selected by its own window ID.
+
 Background control is best effort. Apps can ignore synthetic events, open dialogs or request activation themselves. Some apps pause drawing while covered or hidden, which leaves captures outdated. Verify actions using the returned controls or a window capture. Prefer accessible controls. Coordinate clicks, scrolling and dragging use the private Quartz window location setter and window number field. When those are unavailable the helper reports an error. It never retries with system-wide events. Matching windows by ID and reaching windows on other Spaces also use private functions, resolved at runtime. Without them the helper matches windows by geometry.
 
 ## Tool protocol

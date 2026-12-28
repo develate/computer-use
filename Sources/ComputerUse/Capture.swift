@@ -104,8 +104,11 @@ extension Screen {
             }
             filter = SCContentFilter(desktopIndependentWindow: match)
             config.ignoreShadowsSingleWindow = true
-            config.sourceRect = selected.bounds.intersection(bounds)
-                .offsetBy(dx: -selected.bounds.minX, dy: -selected.bounds.minY)
+            // A window and its sheets are captured as a group, measured from the desktop's origin.
+            // A window on its own is measured from its corner.
+            let visible = selected.bounds.intersection(bounds)
+            config.sourceRect = Accessibility.hasSheetGroup(selected) ? visible
+                : visible.offsetBy(dx: -selected.bounds.minX, dy: -selected.bounds.minY)
             crop = region
         } else {
             let overlays = content.windows.filter { $0.title == CursorOverlay.title }
